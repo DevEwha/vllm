@@ -3018,6 +3018,136 @@ class GPUModelRunner(
             **model_kwargs,
         )
 
+    def _model_forward_split(
+        self,
+        scheduler_output: "SchedulerOutput",
+        input_ids: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **model_kwargs: dict[str, Any],
+    ) -> Any:
+        """
+        Execute model forward pass with split execution for partial prefix caching.
+
+        This handles the two-phase execution:
+        - Phase 1: Process new tokens through cached layers (0 to split_layer_idx)
+        - Phase 2: Process all tokens through non-cached layers (split_layer_idx to end)
+
+        Args:
+            scheduler_output: Scheduler output with request information
+            input_ids: Input token IDs (new tokens only)
+            positions: Token positions
+            intermediate_tensors: Tensors from previous pipeline stages
+            inputs_embeds: Input embeddings
+            **model_kwargs: Additional model arguments
+
+        Returns:
+            Model output tensor
+        """
+        # Get request information (simplified for single request case)
+        # In production, this should handle batched requests
+        num_reqs = self.input_batch.num_reqs
+        req_ids = self.input_batch.req_ids[:num_reqs]
+
+        # For now, handle single request case
+        # TODO: Extend to handle batched requests with different num_computed_tokens
+        if num_reqs != 1:
+            # Fall back to standard forward for batched requests
+            return self._model_forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **model_kwargs,
+            )
+
+        req_id = req_ids[0]
+        req_index = 0
+        num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
+
+        # If no prefix tokens are cached, use standard forward
+        if num_computed == 0:
+            return self._model_forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **model_kwargs,
+            )
+
+        # Load cached hidden states for prefix
+        cached_hidden_states = None
+        if self.hidden_state_cache:
+            cached_hidden_states = self.hidden_state_cache.load_blocks(
+                request_id=req_id,
+                start_pos=0,
+                end_pos=num_computed,
+            )
+
+        num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
+        logger.info(
+            f"🔍 Split execution: req_id={req_id}, "
+            f"num_computed={num_computed}, "
+            f"num_new_tokens={num_new_tokens}, "
+            f"total={num_computed + num_new_tokens}, "
+            f"cached_hidden={'✓' if cached_hidden_states is not None else '✗'}"
+        )
+
+        # Call model with split execution parameters
+        model_output = self.model(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            split_layer_idx=self.split_layer_idx,
+            cached_hidden_states=cached_hidden_states,
+            return_split_hidden=True,
+            **model_kwargs,
+        )
+
+        # Handle both tuple and single return value cases
+        # (torch.compile or other wrappers may interfere with tuple returns)
+        logger.info(
+            f"📦 Model output type: {type(model_output)}, "
+            f"is_tuple={isinstance(model_output, tuple)}, "
+            f"len={len(model_output) if isinstance(model_output, tuple) else 'N/A'}"
+        )
+
+        if isinstance(model_output, tuple):
+            if len(model_output) == 2:
+                output, split_hidden_states = model_output
+                logger.info(f"📦 Unpacked 2-tuple: split_hidden={'✓' if split_hidden_states is not None else '✗'}")
+            else:
+                # (output, aux_hidden_states, split_hidden_states)
+                output = model_output[0]
+                split_hidden_states = model_output[-1]
+                logger.info(f"📦 Unpacked {len(model_output)}-tuple: split_hidden={'✓' if split_hidden_states is not None else '✗'}")
+        else:
+            output = model_output
+            split_hidden_states = None
+            logger.info(f"📦 Single return value (not a tuple)")
+
+        # Cache the updated hidden states at split layer
+        # This includes the new tokens appended to the sequence
+        num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
+        total_tokens = num_computed + num_new_tokens
+
+        # Store the split hidden states for the entire sequence so far
+        if self.hidden_state_cache and split_hidden_states is not None:
+            self.hidden_state_cache.store_blocks(
+                request_id=req_id,
+                hidden_states=split_hidden_states,
+                start_pos=0,
+                end_pos=total_tokens,
+            )
+            logger.info(
+                f"💿 Cached hidden states at layer {self.split_layer_idx}: "
+                f"{total_tokens} tokens (shape: {split_hidden_states.shape})"
+            )
+
+        return output
+
     @staticmethod
     def _is_uniform_decode(
         max_num_scheduled_tokens: int,
@@ -3480,6 +3610,24 @@ class GPUModelRunner(
             self.model_config.is_encoder_decoder and num_encoder_reqs > 0
         )
 
+        # Check if we need split execution (skip compile for split execution)
+        # Only use split execution for prefill mode (num_new_tokens > 1)
+        # In decode mode (1 token), concatenating hidden states causes attention misalignment
+        use_split_execution = (
+            self.split_layer_idx is not None
+            and self.input_batch.num_reqs == 1  # Only single request supported for now
+            and self.input_batch.num_computed_tokens_cpu[0] > 0  # Cache hit
+            and max_num_scheduled_tokens > 1  # Prefill mode (not decode)
+        )
+
+        # Skip compilation for encoder inputs or split execution
+        skip_compile = has_encoder_input or use_split_execution
+
+        # Disable CUDA graph for split execution (tuple returns don't work with CUDA graphs)
+        if use_split_execution:
+            cudagraph_mode = CUDAGraphMode.NONE
+            logger.info("⚡ Disabling CUDA graph for split execution")
+
         # Run the model.
         # Use persistent buffers for CUDA graphs.
         with (
@@ -3492,18 +3640,29 @@ class GPUModelRunner(
                 batch_descriptor=batch_desc,
                 ubatch_slices=ubatch_slices_padded,
                 slot_mapping=slot_mappings,
-                skip_compiled=has_encoder_input,
+                skip_compiled=skip_compile,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
         ):
-            model_output = self._model_forward(
-                input_ids=input_ids,
-                positions=positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **model_kwargs,
-            )
+            if use_split_execution:
+                logger.info("🚀 Using split execution for partial prefix caching")
+                model_output = self._model_forward_split(
+                    scheduler_output=scheduler_output,
+                    input_ids=input_ids,
+                    positions=positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **model_kwargs,
+                )
+            else:
+                model_output = self._model_forward(
+                    input_ids=input_ids,
+                    positions=positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **model_kwargs,
+                )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -5869,6 +6028,31 @@ class GPUModelRunner(
         """
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+
+        # Initialize split layer index for partial prefix caching
+        self.split_layer_idx = None
+        self.hidden_state_cache = None
+        if kv_cache_config and len(kv_cache_config.kv_cache_groups) > 1:
+            # Check if we have partial prefix caching (multiple groups with different enable_prefix_caching)
+            has_partial_caching = any(
+                not g.enable_prefix_caching for g in kv_cache_config.kv_cache_groups
+            )
+            if has_partial_caching:
+                # Split point is at the end of group 0 (cached layers)
+                self.split_layer_idx = len(kv_cache_config.kv_cache_groups[0].layer_names)
+
+                # Initialize hidden state cache
+                from vllm.v1.core.hidden_state_cache import HiddenStateCache
+                block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+                self.hidden_state_cache = HiddenStateCache(block_size)
+
+                logger.info(
+                    f"🔀 Partial prefix caching enabled: "
+                    f"split_layer_idx={self.split_layer_idx}, "
+                    f"cached_layers={kv_cache_config.kv_cache_groups[0].layer_names[:3]}...{kv_cache_config.kv_cache_groups[0].layer_names[-1]}, "
+                    f"non_cached_layers={kv_cache_config.kv_cache_groups[1].layer_names[:3]}...{kv_cache_config.kv_cache_groups[1].layer_names[-1]}"
+                )
+
         self.may_add_encoder_only_layers_to_kv_cache_config()
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
         self.initialize_attn_backend(kv_cache_config)

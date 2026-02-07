@@ -77,6 +77,11 @@ class CacheConfig:
     `ModelConfig` and that value should be manually duplicated here."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
+    prefix_cache_num_layers: int = -1
+    """Number of layers to enable prefix caching for. If -1, all layers use
+    prefix caching (default). If set to a positive integer N, only the first N
+    layers will use prefix caching, and the remaining layers will recompute KV
+    cache for all tokens. This is useful for research on partial layer caching."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:\n
     - "sha256" uses Pickle for object serialization before hashing. This is the
@@ -189,6 +194,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "prefix_cache_num_layers",
             "prefix_caching_hash_algo",
             "cpu_kvcache_space_bytes",
             "mamba_page_size_padded",

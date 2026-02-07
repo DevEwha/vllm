@@ -469,6 +469,8 @@ class KVCacheGroupSpec:
     layer_names: list[str]
     # The KV cache spec of this manager layer
     kv_cache_spec: KVCacheSpec
+    # Whether to enable prefix caching for this group
+    enable_prefix_caching: bool = True
 
 
 @dataclass

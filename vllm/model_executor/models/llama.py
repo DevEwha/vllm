@@ -404,8 +404,21 @@ class LlamaModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
+        # NEW parameters for partial prefix caching
+        split_layer_idx: int | None = None,
+        cached_hidden_states: torch.Tensor | None = None,
+        return_split_hidden: bool = False,
         **extra_layer_kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        # Debug logging for split execution
+        if return_split_hidden and split_layer_idx is not None:
+            from vllm.logger import logger
+            logger.info(
+                f"📍 LlamaModel.forward: return_split_hidden={return_split_hidden}, "
+                f"split_layer_idx={split_layer_idx}, "
+                f"cached_hidden={'✓' if cached_hidden_states is not None else '✗'}"
+            )
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -417,12 +430,56 @@ class LlamaModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
+        # Determine layer ranges for split execution
+        if split_layer_idx is not None:
+            phase1_end = min(split_layer_idx, self.end_layer) - self.start_layer
+            phase2_start = phase1_end
+        else:
+            phase1_end = self.end_layer - self.start_layer
+            phase2_start = phase1_end  # No phase 2
+
         aux_hidden_states = []
+
+        # Phase 1: Process layers up to split point
         for idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer)
+            islice(self.layers, self.start_layer, self.start_layer + phase1_end)
         ):
-            if idx in self.aux_hidden_state_layers:
+            actual_idx = self.start_layer + idx
+            if actual_idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)
+            hidden_states, residual = layer(
+                positions, hidden_states, residual, **extra_layer_kwargs
+            )
+
+        # Save phase 1 output if requested (for hidden state caching)
+        split_hidden_states = None
+        if return_split_hidden and split_layer_idx is not None:
+            # Normalize before saving
+            split_hidden_states = (hidden_states + residual).clone()
+
+        # Merge with cached hidden states if provided
+        if cached_hidden_states is not None and split_layer_idx is not None:
+            # Concatenate: [cached_prefix | new_tokens]
+            hidden_states = torch.cat([cached_hidden_states, hidden_states + residual], dim=0)
+            residual = None  # Reset residual after concatenation
+
+            # Update positions to cover all tokens [0..total_len]
+            total_len = hidden_states.shape[0]
+            positions = torch.arange(
+                total_len, dtype=positions.dtype, device=positions.device
+            )
+
+        # Phase 2: Process remaining layers
+        for idx, layer in enumerate(
+            islice(
+                self.layers,
+                self.start_layer + phase2_start,
+                self.end_layer,
+            )
+        ):
+            actual_idx = self.start_layer + phase2_start + idx
+            if actual_idx in self.aux_hidden_state_layers:
+                aux_hidden_states.append(hidden_states + residual if residual is not None else hidden_states)
             hidden_states, residual = layer(
                 positions, hidden_states, residual, **extra_layer_kwargs
             )
@@ -433,6 +490,18 @@ class LlamaModel(nn.Module):
             )
 
         hidden_states, _ = self.norm(hidden_states, residual)
+
+        if return_split_hidden:
+            from vllm.logger import logger
+            logger.info(
+                f"📤 LlamaModel returning: split_hidden={'✓' if split_hidden_states is not None else '✗'}, "
+                f"split_shape={split_hidden_states.shape if split_hidden_states is not None else 'None'}, "
+                f"aux_hidden={len(aux_hidden_states)}"
+            )
+            # Always return tuple when return_split_hidden is True
+            if len(aux_hidden_states) > 0:
+                return hidden_states, aux_hidden_states, split_hidden_states
+            return hidden_states, split_hidden_states
 
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
@@ -585,9 +654,18 @@ class LlamaForCausalLM(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+        split_layer_idx: int | None = None,
+        cached_hidden_states: torch.Tensor | None = None,
+        return_split_hidden: bool = False,
+    ) -> torch.Tensor | IntermediateTensors | tuple:
         model_output = self.model(
-            input_ids, positions, intermediate_tensors, inputs_embeds
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            split_layer_idx=split_layer_idx,
+            cached_hidden_states=cached_hidden_states,
+            return_split_hidden=return_split_hidden,
         )
         return model_output
 

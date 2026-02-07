@@ -140,6 +140,14 @@ class KVCacheManager:
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
 
+        # Initialize hidden state cache for partial prefix caching
+        self.hidden_state_cache = None
+        if any(not g.enable_prefix_caching for g in kv_cache_config.kv_cache_groups):
+            from vllm.v1.core.hidden_state_cache import HiddenStateCache
+
+            block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+            self.hidden_state_cache = HiddenStateCache(block_size)
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
@@ -375,6 +383,46 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_hidden_states(
+        self,
+        request_id: str,
+        hidden_states: "torch.Tensor",
+        start_pos: int,
+        end_pos: int,
+    ) -> None:
+        """
+        Cache hidden states at the split layer for partial prefix caching.
+
+        Args:
+            request_id: The request ID
+            hidden_states: Tensor of shape [batch_size, seq_len, hidden_dim]
+            start_pos: Starting token position (inclusive)
+            end_pos: Ending token position (exclusive)
+        """
+        if self.hidden_state_cache:
+            self.hidden_state_cache.store_blocks(request_id, hidden_states, start_pos, end_pos)
+
+    def get_cached_hidden_states(
+        self,
+        request_id: str,
+        start_pos: int,
+        end_pos: int,
+    ) -> "torch.Tensor | None":
+        """
+        Load cached hidden states for the given range.
+
+        Args:
+            request_id: The request ID
+            start_pos: Starting token position (inclusive)
+            end_pos: Ending token position (exclusive)
+
+        Returns:
+            Tensor of shape [batch_size, seq_len, hidden_dim] or None if not found
+        """
+        if self.hidden_state_cache:
+            return self.hidden_state_cache.load_blocks(request_id, start_pos, end_pos)
+        return None
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -384,6 +432,8 @@ class KVCacheManager:
             request: The request to free the blocks.
         """
         self.coordinator.free(request.request_id)
+        if self.hidden_state_cache:
+            self.hidden_state_cache.free(request.request_id)
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

@@ -1228,6 +1228,23 @@ def get_kv_cache_groups(
         # attention free models.
         return []
 
+    # Check if partial layer prefix caching is enabled
+    prefix_cache_num_layers = vllm_config.cache_config.prefix_cache_num_layers
+    if prefix_cache_num_layers > 0 and is_kv_cache_spec_uniform(kv_cache_spec):
+        # Split layers at the cutoff for partial prefix caching
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        sorted_layers = sorted(kv_cache_spec.keys(),
+                               key=lambda x: extract_layer_index(x))
+        group0_layers = sorted_layers[:prefix_cache_num_layers]
+        group1_layers = sorted_layers[prefix_cache_num_layers:]
+
+        merged_spec = list(kv_cache_spec.values())[0]
+        return [
+            KVCacheGroupSpec(group0_layers, merged_spec, enable_prefix_caching=True),
+            KVCacheGroupSpec(group1_layers, merged_spec, enable_prefix_caching=False),
+        ]
+
     if is_kv_cache_spec_uniform(kv_cache_spec):
         # KV cache of all layers are the same, which is true for
         # most models. Allocate the same amount of memory for
@@ -1536,7 +1553,11 @@ def get_kv_cache_configs(
                 if layer_name in kv_cache_spec_one_worker
             ]
             kv_cache_groups_one_worker.append(
-                KVCacheGroupSpec(group_layer_names_one_worker, group.kv_cache_spec)
+                KVCacheGroupSpec(
+                    group_layer_names_one_worker,
+                    group.kv_cache_spec,
+                    enable_prefix_caching=group.enable_prefix_caching
+                )
             )
         assert sum(
             len(group.layer_names) for group in kv_cache_groups_one_worker

@@ -539,6 +539,121 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         ), hit_length
 
 
+class PartialPrefixCacheCoordinator(KVCacheCoordinator):
+    """
+    KV cache coordinator for partial layer prefix caching.
+
+    This coordinator supports splitting layers into groups where only some
+    groups use prefix caching. For example:
+    - Group 0 (layers 0-14): enable_prefix_caching=True
+    - Group 1 (layers 15-31): enable_prefix_caching=False
+
+    When a prefix match occurs:
+    - Group 0 returns cached blocks (KV cache reused)
+    - Group 1 returns empty blocks (KV recomputed)
+    - num_computed_tokens is based on Group 0's cache hit (enables computation savings)
+    """
+
+    def __init__(
+        self,
+        kv_cache_config: KVCacheConfig,
+        max_model_len: int,
+        use_eagle: bool,
+        enable_caching: bool,
+        enable_kv_cache_events: bool,
+        dcp_world_size: int,
+        pcp_world_size: int,
+        hash_block_size: int,
+        metrics_collector: KVCacheMetricsCollector | None = None,
+    ):
+        # Don't call super().__init__ because we need custom manager creation
+        self.kv_cache_config = kv_cache_config
+        self.max_model_len = max_model_len
+        self.enable_caching = enable_caching
+        self.use_eagle = use_eagle
+
+        from vllm.v1.core.block_pool import BlockPool
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            get_manager_for_kv_cache_spec,
+        )
+
+        self.block_pool = BlockPool(
+            kv_cache_config.num_blocks,
+            enable_caching,
+            hash_block_size,
+            enable_kv_cache_events,
+            metrics_collector,
+        )
+
+        # Create managers with per-group caching settings
+        self.single_type_managers = tuple(
+            get_manager_for_kv_cache_spec(
+                kv_cache_spec=kv_cache_group.kv_cache_spec,
+                block_pool=self.block_pool,
+                enable_caching=kv_cache_group.enable_prefix_caching,  # Per-group!
+                kv_cache_group_id=i,
+                dcp_world_size=dcp_world_size,
+                pcp_world_size=pcp_world_size,
+            )
+            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+        )
+
+        # Store block sizes for later use
+        self.block_sizes = [
+            g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups
+        ]
+
+        assert len(self.single_type_managers) == 2, (
+            "PartialPrefixCacheCoordinator expects exactly 2 groups "
+            "(cached and non-cached)"
+        )
+
+    def find_longest_cache_hit(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """
+        Find cache hits for the caching group only.
+
+        Returns:
+            - Tuple of blocks for each group (cached blocks for group 0, empty for group 1)
+            - Number of computed tokens based on group 0's cache hit
+        """
+        # Group 0: Find cached blocks (has caching enabled)
+        manager_0 = self.single_type_managers[0]
+        spec_0 = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+
+        group0_blocks = manager_0.find_longest_cache_hit(
+            block_hashes=block_hashes,
+            max_length=max_cache_hit_length,
+            kv_cache_group_ids=[0],
+            block_pool=self.block_pool,
+            kv_cache_spec=spec_0,
+            use_eagle=self.use_eagle,
+            alignment_tokens=self.block_sizes[0],
+        )
+
+        num_computed_tokens = len(group0_blocks[0]) * self.block_sizes[0]
+
+        # Group 1: Empty blocks (no caching)
+        # Note: Even though we return empty blocks here, the allocate_slots
+        # will still allocate fresh blocks for all tokens in group 1
+        num_remaining_groups = len(self.single_type_managers) - 1
+        group1_blocks = tuple([] for _ in range(num_remaining_groups))
+
+        if num_computed_tokens > 0:
+            from vllm.logger import logger
+            logger.info(
+                f"💾 Prefix cache hit: {num_computed_tokens} tokens "
+                f"(Group 0: {len(group0_blocks[0])} blocks cached, "
+                f"Group 1: fresh computation)"
+            )
+
+        all_blocks = group0_blocks + group1_blocks
+        return all_blocks, num_computed_tokens
+
+
 def get_kv_cache_coordinator(
     kv_cache_config: KVCacheConfig,
     max_model_len: int,
@@ -561,6 +676,24 @@ def get_kv_cache_coordinator(
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
         )
+
+    # Check for partial prefix caching (some groups cache, others don't)
+    has_partial_caching = any(
+        not g.enable_prefix_caching for g in kv_cache_config.kv_cache_groups
+    )
+    if has_partial_caching:
+        return PartialPrefixCacheCoordinator(
+            kv_cache_config,
+            max_model_len,
+            use_eagle,
+            enable_caching,
+            enable_kv_cache_events,
+            dcp_world_size=dcp_world_size,
+            pcp_world_size=pcp_world_size,
+            hash_block_size=hash_block_size,
+            metrics_collector=metrics_collector,
+        )
+
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
             kv_cache_config,
