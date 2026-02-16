@@ -156,6 +156,36 @@ class Attention(nn.Module):
         self.k_range = torch.tensor(envs.K_SCALE_CONSTANT, dtype=torch.float32)
         self.v_range = torch.tensor(envs.V_SCALE_CONSTANT, dtype=torch.float32)
 
+    def write_kv_to_cache(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> None:
+        """
+        Write pre-computed K,V to cache WITHOUT running attention computation.
+        Used for partial KV recomputation after stage transition:
+        unchanged layers only need K,V cache populated, not attention output.
+        """
+        forward_context: ForwardContext = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+
+        if self_kv_cache.numel() > 0 and key is not None and value is not None:
+            key = key.view(-1, self.num_kv_heads, self.head_size)
+            value = value.view(-1, self.num_kv_heads, self.head_size)
+
+            slot_mapping = attn_metadata.slot_mapping
+            torch.ops._C_cache_ops.reshape_and_cache_flash(
+                key,
+                value,
+                self_kv_cache[0],
+                self_kv_cache[1],
+                slot_mapping.flatten(),
+                self.kv_cache_dtype,
+                self._k_scale,
+                self._v_scale,
+            )
+
     def forward(
         self,
         query: torch.Tensor,
